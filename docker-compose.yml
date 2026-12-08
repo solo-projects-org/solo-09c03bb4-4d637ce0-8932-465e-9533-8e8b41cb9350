@@ -27,6 +27,9 @@ services:
       FIXED_INIT_SEED: "${FIXED_INIT_SEED:-20241208}"
       INIT_SCALE: "${INIT_SCALE:-0.1}"
       DEFAULT_SCORE_CAP: "${DEFAULT_SCORE_CAP:-4096}"
+      # 1 keeps the original single-path default; set DEFAULT_WORKERS=2 to make
+      # two-worker parallel scoring the default for requests omitting "workers".
+      DEFAULT_WORKERS: "${DEFAULT_WORKERS:-1}"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]

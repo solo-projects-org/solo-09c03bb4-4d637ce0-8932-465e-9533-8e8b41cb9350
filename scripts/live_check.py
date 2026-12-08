@@ -9,10 +9,12 @@ Checks, over real HTTP/JSON:
   2. cross-block sample alignment vs an independent full-batch PyTorch
      reference built from the server's OWN fixed initial weights, for
      score_cap in {1, 2, 8} (cap=1 cannot hold one row);
-  3. whole-step rollback: the missing-positive sample is rejected with
+  3. the same alignment for the optional two-worker parallel path
+     (workers=2), including cap=1 and the shared score-cap high-water marks;
+  4. whole-step rollback: the missing-positive sample is rejected with
      MISSING_POSITIVE (HTTP 422) and the live weights/step counter are
      byte-for-byte unchanged;
-  4. a successful step applies exactly ``W <- W0 - lr * grad`` jointly to
+  5. a successful step applies exactly ``W <- W0 - lr * grad`` jointly to
      both towers and the state endpoint reflects the new weights.
 
 Exit code non-zero on any failure.
@@ -106,6 +108,40 @@ def main() -> int:
         if not ok:
             failures.append(f"cap={cap} alignment diffs {d_loss},{d_gi},{d_gt}")
         print(f"  cap={cap:<3} {d_loss:.3e}  {d_gi:.3e}  {d_gt:.3e}  "
+              f"{'PASS' if ok else 'FAIL'} (tiles={out['tile_count']})")
+
+    # ---- 1b) two-worker parallel alignment over HTTP ---------------------
+    print("\n[parallel workers=2 over HTTP] cap  d_loss      d_grad_img  "
+          "d_grad_txt  fwd_peak  bwd_peak  verdict")
+    for cap in (1, 2, 3, 8):
+        requests.post(f"{BASE_URL}/v1/reset", timeout=30)
+        body = dict(cross)
+        body["score_cap"] = cap
+        body["workers"] = 2
+        body["learning_rate"] = 0.0
+        r = requests.post(f"{BASE_URL}/v1/train/step", json=body, timeout=120)
+        if r.status_code != 200:
+            failures.append(f"parallel cap={cap} HTTP {r.status_code}: {r.text[:200]}")
+            print(f"  cap={cap:<3} HTTP {r.status_code}")
+            continue
+        out = r.json()
+        assert out["workers"] == 2
+        budget = out["live_score_budget"]
+        if budget["forward_peak_live_scores"] > cap or \
+                budget["backward_peak_live_scores"] > cap:
+            failures.append(
+                f"parallel cap={cap} shared budget exceeded: {budget}"
+            )
+        d_loss = abs(out["loss"] - ref["loss"])
+        d_gi = mdiff_list(out["image_tower"]["weight_grad"], ref["gi"])
+        d_gt = mdiff_list(out["text_tower"]["weight_grad"], ref["gt"])
+        ok = d_loss <= TOL and d_gi <= TOL and d_gt <= TOL
+        if not ok:
+            failures.append(
+                f"parallel cap={cap} alignment diffs {d_loss},{d_gi},{d_gt}"
+            )
+        print(f"  cap={cap:<3} {d_loss:.3e}  {d_gi:.3e}  {d_gt:.3e}  "
+              f"{budget['forward_peak_live_scores']:>7}  {budget['backward_peak_live_scores']:>7}  "
               f"{'PASS' if ok else 'FAIL'} (tiles={out['tile_count']})")
 
     # lr=0 must not mutate weights.

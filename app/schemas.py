@@ -36,7 +36,18 @@ class TrainStepRequest(BaseModel):
         default=settings.default_score_cap,
         ge=1,
         description="Max number of pairwise scores kept live at once; >= 1. "
-        "Smaller than a row width is allowed.",
+        "Smaller than a row width is allowed. With workers=2 the cap applies "
+        "to both workers combined (scores already computed but still held in "
+        "memory count as well).",
+    )
+    workers: int = Field(
+        default=settings.default_workers,
+        ge=1,
+        le=2,
+        description="Number of CPU workers doing the forward tile scoring in "
+        "parallel. 1 (default) keeps the original single-path behaviour; 2 "
+        "splits the tile stream across two threads sharing one score_cap "
+        "budget. Normalisation stays whole-batch and SGD is applied once.",
     )
     learning_rate: Optional[float] = Field(
         default=None,

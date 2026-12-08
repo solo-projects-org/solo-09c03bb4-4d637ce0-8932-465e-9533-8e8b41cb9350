@@ -6,8 +6,6 @@ reference across many shapes, caps (including cap=1) and random seeds.
 
 from __future__ import annotations
 
-import itertools
-
 import pytest
 import torch
 

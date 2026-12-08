@@ -20,6 +20,7 @@ from .tower import (
     FeatureDimError,
     MissingPositiveError,
     NonFiniteFeatureError,
+    ParallelStepError,
     TrainingState,
     TrainingStepError,
 )
@@ -100,9 +101,15 @@ def create_app() -> FastAPI:
         ``(embed_dim, in_features)``).  The returned gradient pair is used for
         one joint SGD update before the response is sent.
 
-        If any sample lacks a same-number positive, the whole step is rejected
-        with HTTP 422 ``MISSING_POSITIVE`` and the weights remain exactly as
-        they were; the next valid call trains from those same weights.
+        ``workers=2`` (optional) runs the forward/backward tile scoring on two
+        CPU worker threads sharing one global ``score_cap`` budget; the
+        response's ``live_score_budget`` reports the high-water marks of
+        pairwise scores retained simultaneously across both workers.
+
+        If any sample lacks a same-number positive, or a parallel worker
+        fails, the whole step is rejected (HTTP 422 / 500) and the weights
+        remain exactly as they were; the next valid call trains from those
+        same weights.
         """
         try:
             outcome = state.train_step(
@@ -112,10 +119,16 @@ def create_app() -> FastAPI:
                 text_ids=req.text_ids,
                 score_cap=req.score_cap,
                 learning_rate=req.learning_rate,
+                workers=req.workers,
             )
         except MissingPositiveError as exc:
             # Whole-step rollback: nothing was mutated before this check.
             return JSONResponse(status_code=422, content=exc.to_dict())
+        except ParallelStepError as exc:
+            # A worker raised mid-pass: roll the whole step back; weights and
+            # the step counter are unchanged. Checked before the generic
+            # TrainingStepError branch because it is that class's subclass.
+            return JSONResponse(status_code=500, content=exc.to_dict())
         except (FeatureDimError, NonFiniteFeatureError, TrainingStepError) as exc:
             return JSONResponse(status_code=422, content=exc.to_dict())
 

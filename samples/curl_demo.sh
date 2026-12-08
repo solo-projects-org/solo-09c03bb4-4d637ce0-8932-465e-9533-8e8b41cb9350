@@ -39,6 +39,18 @@ jq '. + {score_cap: 1, learning_rate: 0}' "$CROSS" \
   | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \
   | jq "$summary_jq"
 
+echo; echo "==> Optional two-worker parallel scoring (workers=2, cap=3): the cap"
+echo "    applies to BOTH workers combined; response carries the live-score peaks"
+jq '. + {score_cap: 3, workers: 2, learning_rate: 0}' "$CROSS" \
+  | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \
+  | jq "$summary_jq + {live_score_budget}"
+
+echo; echo "==> workers=2 with cap=1: forward and backward still complete (48 unit"
+echo "    tiles, peak live score count = 1 per pass)"
+jq '. + {score_cap: 1, workers: 2, learning_rate: 0}' "$CROSS" \
+  | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \
+  | jq "$summary_jq + {live_score_budget}"
+
 echo; echo "==> One real joint SGD step at lr=0.05, cap=2 (weights are updated)"
 jq '. + {score_cap: 2, learning_rate: 0.05}' "$CROSS" \
   | curl -sS -X POST "$BASE_URL/v1/train/step" -H 'Content-Type: application/json' --data @- \

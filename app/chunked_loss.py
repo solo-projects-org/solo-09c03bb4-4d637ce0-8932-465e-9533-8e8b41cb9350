@@ -39,9 +39,12 @@ materialised either.
 
 from __future__ import annotations
 
-from typing import Iterator, Sequence
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 import torch
+
+if TYPE_CHECKING:
+    from .parallel import ScoreBudget  # noqa: F401  (type-only forward ref)
 
 NEG_INF = float("-inf")
 
@@ -216,12 +219,18 @@ def chunked_statistics(
     pos_cols_by_row: Sequence[Sequence[int]],
     pos_rows_by_col: Sequence[Sequence[int]],
     cap: int,
+    budget: "ScoreBudget | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Run the bounded tile pass and return the four per-line log-sum-exps.
 
     Returns ``(lse_row, lp_row, lse_col, lp_col, tile_count)`` where
     ``lse_row[i] = log sum_j s_ij``, ``lp_row[i] = log sum_{j in PosT(i)} s_ij``
     and the column analogues.
+
+    When a :class:`~app.parallel.ScoreBudget` is supplied every materialised
+    tile retains its permits for the tile's whole lifetime, so the budget's
+    high-water mark records how many pairwise scores were simultaneously live
+    (in single-worker mode that is at most the largest tile size).
     """
     m = P.shape[0]
     n = Q.shape[0]
@@ -240,43 +249,51 @@ def chunked_statistics(
     n_tiles = 0
     for r0, r1, c0, c1 in iter_tiles(m, n, cap):
         n_tiles += 1
-        # The only pairwise-score tensor materialised for this block:
-        # r*c <= cap elements.
-        T = P[r0:r1] @ Q[c0:c1].t()
         rr = torch.arange(r0, r1, device=device)
         cc = torch.arange(c0, c1, device=device)
+        lease = budget.lease((r1 - r0) * (c1 - c0)) if budget is not None else None
+        if lease is not None:
+            lease.__enter__()
+        try:
+            # The only pairwise-score tensor materialised for this block:
+            # r*c <= cap elements; its permits stay held until every statistic
+            # below has been derived from it.
+            T = P[r0:r1] @ Q[c0:c1].t()
 
-        # ---- full-candidate row LSE (image -> text) ----
-        t_row_max = T.max(dim=1).values
-        t_row_lse = torch.logsumexp(T, dim=1)
-        old_row_max = row_max[rr]
-        new_row_max = torch.maximum(old_row_max, t_row_max)
-        row_sum[rr] = (
-            row_sum[rr] * torch.exp(old_row_max - new_row_max)
-            + torch.exp(t_row_lse - new_row_max)
-        )
-        row_max[rr] = new_row_max
+            # ---- full-candidate row LSE (image -> text) ----
+            t_row_max = T.max(dim=1).values
+            t_row_lse = torch.logsumexp(T, dim=1)
+            old_row_max = row_max[rr]
+            new_row_max = torch.maximum(old_row_max, t_row_max)
+            row_sum[rr] = (
+                row_sum[rr] * torch.exp(old_row_max - new_row_max)
+                + torch.exp(t_row_lse - new_row_max)
+            )
+            row_max[rr] = new_row_max
 
-        # ---- full-candidate column LSE (text -> image) ----
-        t_col_max = T.max(dim=0).values
-        t_col_lse = torch.logsumexp(T, dim=0)
-        old_col_max = col_max[cc]
-        new_col_max = torch.maximum(old_col_max, t_col_max)
-        col_sum[cc] = (
-            col_sum[cc] * torch.exp(old_col_max - new_col_max)
-            + torch.exp(t_col_lse - new_col_max)
-        )
-        col_max[cc] = new_col_max
+            # ---- full-candidate column LSE (text -> image) ----
+            t_col_max = T.max(dim=0).values
+            t_col_lse = torch.logsumexp(T, dim=0)
+            old_col_max = col_max[cc]
+            new_col_max = torch.maximum(old_col_max, t_col_max)
+            col_sum[cc] = (
+                col_sum[cc] * torch.exp(old_col_max - new_col_max)
+                + torch.exp(t_col_lse - new_col_max)
+            )
+            col_max[cc] = new_col_max
 
-        # ---- positive-only row LSE ----
-        mask_row = _row_positive_mask(r0, r1, c0, c1, pos_cols_by_row)
-        pt_max, pt_sum = _tile_positive_stats(T, mask_row, dim=1)
-        _merge_online(rp_max, rp_sum, rr, pt_max, pt_sum)
+            # ---- positive-only row LSE ----
+            mask_row = _row_positive_mask(r0, r1, c0, c1, pos_cols_by_row)
+            pt_max, pt_sum = _tile_positive_stats(T, mask_row, dim=1)
+            _merge_online(rp_max, rp_sum, rr, pt_max, pt_sum)
 
-        # ---- positive-only column LSE ----
-        mask_col = _col_positive_mask(r0, r1, c0, c1, pos_rows_by_col)
-        pc_max, pc_sum = _tile_positive_stats(T, mask_col, dim=0)
-        _merge_online(cp_max, cp_sum, cc, pc_max, pc_sum)
+            # ---- positive-only column LSE ----
+            mask_col = _col_positive_mask(r0, r1, c0, c1, pos_rows_by_col)
+            pc_max, pc_sum = _tile_positive_stats(T, mask_col, dim=0)
+            _merge_online(cp_max, cp_sum, cc, pc_max, pc_sum)
+        finally:
+            if lease is not None:
+                lease.__exit__(None, None, None)
 
     lse_row = row_max + torch.log(row_sum)
     lp_row = rp_max + torch.log(rp_sum)
@@ -292,6 +309,13 @@ class ChunkedBidirLoss(torch.autograd.Function):
     outputs) with the bounded tile pass.  Backward replays tiles, forms the
     exact score gradient tile-by-tile and accumulates ``grad_P`` / ``grad_Q``
     through small chunk matmuls.
+
+    With ``workers=2`` both passes run on two CPU worker threads sharing one
+    global :class:`~app.parallel.ScoreBudget` of ``cap`` permits (the bound
+    applies to the two workers combined).  ``stats`` is a plain dict the
+    caller supplies to receive the forward/backward high-water marks of
+    simultaneously retained pairwise scores; ``control`` carries optional
+    test hooks (pause / failure injection).
     """
 
     @staticmethod
@@ -304,17 +328,42 @@ class ChunkedBidirLoss(torch.autograd.Function):
         m: int,
         n: int,
         cap: int,
+        workers: int = 1,
+        stats: dict | None = None,
+        control=None,
     ):
         ctx.pos_cols_by_row = pos_cols_by_row
         ctx.pos_rows_by_col = pos_rows_by_col
         ctx.m = m
         ctx.n = n
         ctx.cap = cap
+        ctx.workers = workers
+        ctx.control = control
+        ctx.stats = stats
 
         with torch.no_grad():
-            lse_row, lp_row, lse_col, lp_col, n_tiles = chunked_statistics(
-                P, Q, pos_cols_by_row, pos_rows_by_col, cap
-            )
+            if workers == 2:
+                # Local import: parallel.py imports helpers from this module.
+                from .parallel import parallel_chunked_statistics
+
+                (
+                    lse_row, lp_row, lse_col, lp_col, n_tiles, fwd_budget
+                ) = parallel_chunked_statistics(
+                    P, Q, pos_cols_by_row, pos_rows_by_col, cap, control
+                )
+                if stats is not None:
+                    stats["forward_peak_live_scores"] = fwd_budget.peak
+            else:
+                from .parallel import ScoreBudget
+
+                fwd_budget = ScoreBudget(cap)
+                (
+                    lse_row, lp_row, lse_col, lp_col, n_tiles
+                ) = chunked_statistics(
+                    P, Q, pos_cols_by_row, pos_rows_by_col, cap, fwd_budget
+                )
+                if stats is not None:
+                    stats["forward_peak_live_scores"] = fwd_budget.peak
             loss_i2t = (lse_row - lp_row).mean()
             loss_t2i = (lse_col - lp_col).mean()
             loss = 0.5 * (loss_i2t + loss_t2i)
@@ -335,42 +384,29 @@ class ChunkedBidirLoss(torch.autograd.Function):
         if grad_loss is None:
             grad_loss = torch.ones((), dtype=P.dtype, device=P.device)
 
-        grad_P = torch.zeros_like(P)
-        grad_Q = torch.zeros_like(Q)
-        inv_m = 1.0 / m
-        inv_n = 1.0 / n
-        half = 0.5
+        if ctx.workers == 2:
+            from .parallel import parallel_backward
 
-        with torch.no_grad():
-            for r0, r1, c0, c1 in iter_tiles(m, n, cap):
-                # Recompute this tile's scores instead of retaining the full
-                # matrix: at most cap pairwise scores are live here.
-                T = P[r0:r1] @ Q[c0:c1].t()
-                rr = torch.arange(r0, r1, device=P.device)
-                cc = torch.arange(c0, c1, device=P.device)
+            grad_P, grad_Q, bwd_budget = parallel_backward(
+                P, Q,
+                lse_row, lp_row, lse_col, lp_col,
+                pos_cols_by_row, pos_rows_by_col,
+                m, n, cap, grad_loss, ctx.control,
+            )
+            if ctx.stats is not None:
+                ctx.stats["backward_peak_live_scores"] = bwd_budget.peak
+        else:
+            from .parallel import ScoreBudget
 
-                # Full-candidate softmax probabilities restricted to tile.
-                p_row = torch.exp(T - lse_row[rr].unsqueeze(1))
-                p_col = torch.exp(T - lse_col[cc].unsqueeze(0))
-
-                # Positive distributions restricted to tile.
-                mask_row = _row_positive_mask(r0, r1, c0, c1, pos_cols_by_row)
-                q_row = mask_row.to(T.dtype) * torch.exp(
-                    T - lp_row[rr].unsqueeze(1)
-                )
-                mask_col = _col_positive_mask(r0, r1, c0, c1, pos_rows_by_col)
-                q_col = mask_col.to(T.dtype) * torch.exp(
-                    T - lp_col[cc].unsqueeze(0)
-                )
-
-                # dL/dS for this tile (see module docstring).
-                G_t = grad_loss * half * (
-                    inv_m * (p_row - q_row) + inv_n * (p_col - q_col)
-                )
-
-                # Accumulate projection-feature gradients chunk by chunk.
-                grad_P[r0:r1] += G_t @ Q[c0:c1]
-                grad_Q[c0:c1] += G_t.t() @ P[r0:r1]
+            bwd_budget = ScoreBudget(cap)
+            grad_P, grad_Q = ChunkedBidirLoss._sequential_backward(
+                P, Q,
+                lse_row, lp_row, lse_col, lp_col,
+                pos_cols_by_row, pos_rows_by_col,
+                m, n, cap, grad_loss, bwd_budget,
+            )
+            if ctx.stats is not None:
+                ctx.stats["backward_peak_live_scores"] = bwd_budget.peak
 
         return (
             grad_P,
@@ -380,4 +416,53 @@ class ChunkedBidirLoss(torch.autograd.Function):
             None,  # m
             None,  # n
             None,  # cap
+            None,  # workers
+            None,  # stats
+            None,  # control
         )
+
+    @staticmethod
+    def _sequential_backward(
+        P, Q, lse_row, lp_row, lse_col, lp_col,
+        pos_cols_by_row, pos_rows_by_col,
+        m, n, cap, grad_loss, budget,
+    ):
+        grad_P = torch.zeros_like(P)
+        grad_Q = torch.zeros_like(Q)
+        inv_m = 1.0 / m
+        inv_n = 1.0 / n
+        half = 0.5
+
+        with torch.no_grad():
+            for r0, r1, c0, c1 in iter_tiles(m, n, cap):
+                rr = torch.arange(r0, r1, device=P.device)
+                cc = torch.arange(c0, c1, device=P.device)
+                with budget.lease((r1 - r0) * (c1 - c0)):
+                    # Recompute this tile's scores instead of retaining the full
+                    # matrix: at most cap pairwise scores are live here.
+                    T = P[r0:r1] @ Q[c0:c1].t()
+
+                    # Full-candidate softmax probabilities restricted to tile.
+                    p_row = torch.exp(T - lse_row[rr].unsqueeze(1))
+                    p_col = torch.exp(T - lse_col[cc].unsqueeze(0))
+
+                    # Positive distributions restricted to tile.
+                    mask_row = _row_positive_mask(r0, r1, c0, c1, pos_cols_by_row)
+                    q_row = mask_row.to(T.dtype) * torch.exp(
+                        T - lp_row[rr].unsqueeze(1)
+                    )
+                    mask_col = _col_positive_mask(r0, r1, c0, c1, pos_rows_by_col)
+                    q_col = mask_col.to(T.dtype) * torch.exp(
+                        T - lp_col[cc].unsqueeze(0)
+                    )
+
+                    # dL/dS for this tile (see module docstring).
+                    G_t = grad_loss * half * (
+                        inv_m * (p_row - q_row) + inv_n * (p_col - q_col)
+                    )
+
+                    # Accumulate projection-feature gradients chunk by chunk.
+                    grad_P[r0:r1] += G_t @ Q[c0:c1]
+                    grad_Q[c0:c1] += G_t.t() @ P[r0:r1]
+
+        return grad_P, grad_Q

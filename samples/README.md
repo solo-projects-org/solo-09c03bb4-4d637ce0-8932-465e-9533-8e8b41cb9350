@@ -35,6 +35,24 @@ number appears on the opposite side, so the endpoint returns
 `422 MISSING_POSITIVE` with a `details` list and leaves both towers at their
 current weights (the next valid call uses the same weights).
 
+## `parallel_request.json` — optional two-worker parallel scoring
+
+The same 6×8 cross-block batch but with `"workers": 2` and `"score_cap": 3`.
+The 18 tiles are split round-robin across two CPU worker threads that share
+one global budget of 3 score permits, so the combined number of simultaneously
+retained pairwise scores never exceeds 3 (computed-but-still-held scores
+included). Normalisation stays whole-batch even though each artifact's
+positives are processed by both workers, and success applies exactly one
+joint two-tower SGD update. The response's `live_score_budget` reports the
+forward/backward high-water marks. A failing worker instead returns
+`500 PARALLEL_WORKER_FAILED` with weights and step counter untouched.
+
+```bash
+curl -sS -X POST http://localhost:8000/v1/train/step \
+  -H 'Content-Type: application/json' \
+  --data @samples/parallel_request.json | jq '.live_score_budget, .loss, .workers'
+```
+
 ## Try it against Docker Compose
 
 ```bash
@@ -51,5 +69,7 @@ bash samples/curl_demo.sh http://127.0.0.1:8000
 ```
 
 The curl demo prints the loss, both directional means, tile count and
-gradient magnitudes for `score_cap = 2` and `score_cap = 1`, then shows the
-422 rollback response and the unchanged `step_count`.
+gradient magnitudes for `score_cap = 2` and `score_cap = 1`, the two-worker
+parallel calls (`workers=2` at cap=3 and cap=1, including the
+`live_score_budget` peaks), then shows the 422 rollback response and the
+unchanged `step_count`.

@@ -51,6 +51,10 @@ class Settings:
     init_scale: float = _float("INIT_SCALE", 0.1)
     # Cap used when a request omits ``score_cap``.
     default_score_cap: int = _int("DEFAULT_SCORE_CAP", 4096)
+    # Number of forward-scoring CPU workers used when a request omits
+    # ``workers``: 1 keeps the original single-path behaviour, 2 enables the
+    # optional two-worker parallel pass with a shared score-cap budget.
+    default_workers: int = _int("DEFAULT_WORKERS", 1)
 
 
 settings = Settings()

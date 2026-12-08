@@ -24,6 +24,7 @@ from torch import nn
 
 from .chunked_loss import ChunkedBidirLoss, build_positive_index_lists, tile_count
 from .config import Settings, settings as default_settings
+from .parallel import ParallelControl, ParallelWorkerError
 
 
 class TrainingStepError(Exception):
@@ -53,6 +54,12 @@ class FeatureDimError(TrainingStepError):
 
 class NonFiniteFeatureError(TrainingStepError):
     code = "NON_FINITE_FEATURES"
+
+
+class ParallelStepError(TrainingStepError):
+    """A parallel scoring worker failed; the whole step is rolled back."""
+
+    code = ParallelWorkerError.code
 
 
 class DualTower(nn.Module):
@@ -126,6 +133,9 @@ class StepOutcome:
     text_count: int
     positive_pair_count: int
     step_index: int
+    workers: int = 1
+    forward_peak_live_scores: int = 0
+    backward_peak_live_scores: int = 0
 
     def to_response(self) -> dict[str, Any]:
         return {
@@ -135,6 +145,7 @@ class StepOutcome:
             "loss_image_to_text": self.loss_image_to_text,
             "loss_text_to_image": self.loss_text_to_image,
             "score_cap": self.score_cap,
+            "workers": self.workers,
             "tile_count": self.tile_count,
             "pair_count": self.pair_count,
             "batch": {
@@ -144,6 +155,14 @@ class StepOutcome:
             },
             "learning_rate": self.learning_rate,
             "sgd_applied": self.sgd_applied,
+            # High-water marks of pairwise scores retained at once, counted
+            # across *all* workers combined; always <= score_cap.
+            "live_score_budget": {
+                "cap": self.score_cap,
+                "workers": self.workers,
+                "forward_peak_live_scores": self.forward_peak_live_scores,
+                "backward_peak_live_scores": self.backward_peak_live_scores,
+            },
             "image_tower": {
                 "projection": "Linear(bias=False)",
                 "weight_shape": list(self.image_weight_grad_shape),
@@ -193,6 +212,7 @@ class TrainingState:
             "init_scale": self.config.init_scale,
             "default_learning_rate": self.config.learning_rate,
             "default_score_cap": self.config.default_score_cap,
+            "default_workers": self.config.default_workers,
             "torch_version": torch.__version__,
         }
 
@@ -228,9 +248,12 @@ class TrainingState:
         text_ids: Sequence[str],
         score_cap: int,
         learning_rate: float | None,
+        workers: int = 1,
+        control: ParallelControl | None = None,
     ) -> StepOutcome:
         # Serialise steps so the returned gradients always correspond to the
-        # weights that were actually updated.
+        # weights that were actually updated.  Inside one step the forward
+        # scoring may run on two worker threads, but they only read weights.
         with self._lock:
             m = len(image_features)
             n = len(text_features)
@@ -269,6 +292,8 @@ class TrainingState:
                 raise NonFiniteFeatureError("feature vectors must contain only finite numbers")
             if score_cap < 1:
                 raise TrainingStepError("score_cap must be >= 1")
+            if workers not in (1, 2):
+                raise TrainingStepError("workers must be 1 or 2")
 
             lr = float(
                 self.config.learning_rate if learning_rate is None else learning_rate
@@ -276,14 +301,28 @@ class TrainingState:
 
             # 3) Forward + backward through the bounded chunked kernel.
             #    Only the projection parameters carry grads; features are
-            #    plain inputs.
+            #    plain inputs.  With workers=2 both passes run on two CPU
+            #    threads sharing one global score-cap budget.
             self.tower.zero_grad(set_to_none=True)
             P = F.linear(X, self.tower.image_proj.weight)
             Q = F.linear(Y, self.tower.text_proj.weight)
-            loss_out, loss_i2t_out, loss_t2i_out = ChunkedBidirLoss.apply(
-                P, Q, pos_txt, pos_img, m, n, int(score_cap)
-            )
-            loss_out.backward()
+            kernel_stats: dict[str, int] = {}
+            try:
+                loss_out, loss_i2t_out, loss_t2i_out = ChunkedBidirLoss.apply(
+                    P, Q, pos_txt, pos_img, m, n,
+                    int(score_cap), int(workers), kernel_stats, control,
+                )
+                loss_out.backward()
+            except ParallelWorkerError as exc:
+                # Whole-step rollback: no weight/step mutation has happened
+                # yet, and the worker threads are already joined inside the
+                # runner.  Clear any partial grad state so the next step
+                # starts clean.
+                self.tower.zero_grad(set_to_none=True)
+                raise ParallelStepError(
+                    "a parallel scoring worker failed; the whole step is "
+                    f"rolled back and weights are unchanged: {exc}",
+                ) from exc
 
             grad_img = self.tower.image_proj.weight.grad
             grad_txt = self.tower.text_proj.weight.grad
@@ -331,4 +370,11 @@ class TrainingState:
                 step_index=self.step_count,
                 image_weight_grad_shape=tuple(grad_img.shape),
                 text_weight_grad_shape=tuple(grad_txt.shape),
+                workers=int(workers),
+                forward_peak_live_scores=int(
+                    kernel_stats.get("forward_peak_live_scores", 0)
+                ),
+                backward_peak_live_scores=int(
+                    kernel_stats.get("backward_peak_live_scores", 0)
+                ),
             )
